@@ -1,10 +1,11 @@
 # rept 1
 
 Herramienta de retopología *clean-room* escrita en Rust con macroquad.
-Versión **1.6.3**.
+Versión **1.7.0**.
 
 Quads pegados a la superficie, aristas rectas, simetría y trazado libre con
-lápiz.
+lápiz. Carga mallas de hasta **6 millones de triángulos** manteniendo la
+interacción fluida.
 
 ## Compilar y ejecutar
 
@@ -20,6 +21,17 @@ Abrir un modelo al arrancar:
 ```
 
 Modelos de prueba incluidos en `modelos/`.
+
+## Modelos grandes
+
+- Límite actual: ~6.000.000 de triángulos y 8.000.000 de vértices.
+- La malla base se construye una sola vez al cargar; editar la retopología no
+  vuelve a copiar millones de vértices a la GPU.
+- Medición rápida de carga y drawcalls:
+
+```powershell
+.\target\release\rept-1.exe --bench ruta\modelo.ply
+```
 
 ## Controles
 

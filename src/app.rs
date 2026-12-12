@@ -677,7 +677,7 @@ struct TestRun {
 pub struct App {
     high: TriMesh,
     high_render: Vec<Mesh>,
-    recolor: bool,
+    high_dirty: bool,
     cam: OrbitCam,
     retopo: Retopo,
     history: Vec<(String, Retopo)>,
@@ -813,7 +813,7 @@ impl App {
             .unwrap_or_else(|| models_dir.clone());
 
         let default_model = ensure_sample_files(&models_dir);
-        let mut high = if let Some(p) = open_path.as_ref() {
+        let high = if let Some(p) = open_path.as_ref() {
             mesh::load_file(p).unwrap_or_else(|e| {
                 eprintln!("No se pudo abrir {}: {e}", p.display());
                 mesh::generate_study_head()
@@ -821,11 +821,10 @@ impl App {
         } else {
             mesh::load_file(&default_model).unwrap_or_else(|_| mesh::generate_study_head())
         };
-        high.recolor_dummy();
         let mut app = Self {
             high,
             high_render: Vec::new(),
-            recolor: true,
+            high_dirty: true,
             cam: OrbitCam::default(),
             retopo: Retopo::default(),
             history: Vec::new(),
@@ -922,12 +921,6 @@ impl App {
         };
         app.refresh_models();
         app.refresh_references();
-        if let Some(p) = open_path {
-            if let Ok(m) = mesh::load_file(&p) {
-                app.high = m;
-                app.recolor = true;
-            }
-        }
         if app.test_path.is_some() {
             app.test = Some(TestRun {
                 frame: 0,
@@ -1046,7 +1039,6 @@ impl App {
                         self.retopo.verts[i].normal = hit.normal;
                     }
                 }
-                self.recolor = true;
                 self.toast("Malla suavizada sobre la superficie");
             } else {
                 self.relax_anim = Some(anim);
@@ -1265,7 +1257,6 @@ impl App {
 
         // Camera navigation waits for menus and dialogs to close.
         if !blocking && self.menu.is_none() && lay.view.contains(self.mouse) {
-            let mut changed = false;
             // Acercamiento suave hacia la distancia objetivo.
             {
                 let dt = get_frame_time().clamp(0.0, 0.1);
@@ -1293,7 +1284,6 @@ impl App {
                     self.cam.yaw -= delta.x * ORBIT_SPEED;
                     self.cam.pitch = (self.cam.pitch + delta.y * ORBIT_SPEED * 0.8)
                         .clamp(-1.45, 1.45);
-                    changed = true;
                 }
             }
             if input.mmb_down && delta.length_squared() > 0.0 {
@@ -1303,7 +1293,6 @@ impl App {
                 let scale = self.cam.dist * PAN_SPEED;
                 self.cam.target -= right * delta.x * scale;
                 self.cam.target += up * delta.y * scale;
-                changed = true;
             }
             if input.wheel.abs() > 0.01 {
                 let k = ZOOM_STEP.powf(input.wheel.signum());
@@ -1313,10 +1302,6 @@ impl App {
                 if let Some(hit) = self.high.raycast(origin, rd) {
                     self.cam.target = hit.pos + (self.cam.target - hit.pos) * k;
                 }
-                changed = true;
-            }
-            if changed {
-                self.recolor = true;
             }
         }
 
@@ -1830,7 +1815,6 @@ impl App {
                 self.selected_faces.remove(&fi);
             }
         }
-        self.recolor = true;
     }
 
     fn side_selected(&self, side: bool) -> bool {
@@ -2017,7 +2001,6 @@ impl App {
         }
         self.push_undo_snapshot();
         self.retopo = work;
-        self.recolor = true;
         self.toast(format!(
             "Simetría {} activada (+{} puntos, +{} quads espejo)",
             self.sym_axis.label(),
@@ -2521,7 +2504,6 @@ impl App {
             .collect();
         self.selected_edges.clear();
         self.selected_faces.clear();
-        self.recolor = true;
         self.toast("Quads eliminados");
     }
 
@@ -2607,7 +2589,6 @@ impl App {
         for fi in &dead {
             self.selected_faces.remove(fi);
         }
-        self.recolor = true;
         self.toast(format!("{} quad(s) divididos", dead.len()));
     }
 
@@ -2661,7 +2642,6 @@ impl App {
         self.remove_vertices(&ebs);
         self.selected_edges.clear();
         self.selected_faces.clear();
-        self.recolor = true;
         self.toast("Arista colapsada");
     }
 
@@ -2694,7 +2674,6 @@ impl App {
                 self.selected_verts.insert(mid as usize);
                 self.selected_vert = Some(mid as usize);
                 self.dragging = None;
-                self.recolor = true;
                 self.toast(format!(
                     "Punto insertado en la arista ({} caras nuevas)",
                     self.retopo.faces.len() - before
@@ -2729,7 +2708,6 @@ impl App {
         self.pending.clear();
         self.draft_created.clear();
         self.draft_undo = None;
-        self.recolor = true;
         self.toast(format!(
             "Malla reparada: {} caras y {} puntos eliminados",
             faces, verts
@@ -2793,7 +2771,6 @@ impl App {
         self.selected_edges.clear();
         self.selected_vert = None;
         self.dragging = None;
-        self.recolor = true;
         let new_quads = self.retopo.faces.len() - before_faces;
         self.toast(format!(
             "Loop x{} insertado: {} quads nuevos ({} puntos)",
@@ -2915,7 +2892,6 @@ impl App {
             self.draft_undo = None;
             self.dragging = None;
             self.selected_vert = None;
-            self.recolor = true;
             self.last_action = label.clone();
             self.toast(format!("Deshecho: {label}"));
         } else {
@@ -2936,7 +2912,6 @@ impl App {
             self.draft_undo = None;
             self.dragging = None;
             self.selected_vert = None;
-            self.recolor = true;
             self.last_action = label.clone();
             self.toast(format!("Rehecho: {label}"));
         } else {
@@ -2957,7 +2932,6 @@ impl App {
         self.push_undo_named("Transferir a superficie");
         let (moved, max_dev) = transfer_retopo_to_surface(&mut self.retopo, &self.high);
         self.conform = None;
-        self.recolor = true;
         self.toast(format!("Transferidos {moved} punto(s) · desvío máx {max_dev:.3}"));
     }
 
@@ -2974,7 +2948,6 @@ impl App {
         self.selected_faces.clear();
         self.selected_vert = None;
         self.dragging = None;
-        self.recolor = true;
         self.toast(format!("Subdividido: {} quads", self.retopo.faces.len()));
     }
 
@@ -3004,7 +2977,6 @@ impl App {
                 self.dragging = None;
                 self.pending.clear();
                 self.conform = None;
-                self.recolor = true;
                 self.toast(format!("Auto malla: {} quads generados (rejilla adaptada a la forma)", out.faces.len()));
             }
             Err(e) => self.toast(format!("Auto malla: {e}")),
@@ -3130,7 +3102,6 @@ impl App {
         self.retopo.verts.extend(verts);
         self.retopo.faces.extend(faces);
         self.conform = None;
-        self.recolor = true;
         // Los trazos ya viven como quads; se limpian para no duplicarlos si
         // se vuelve a pulsar Ejecutar.
         self.trace_strokes.clear();
@@ -3159,7 +3130,6 @@ impl App {
         self.selected_vert = None;
         self.dragging = None;
         self.pending.clear();
-        self.recolor = true;
         self.toast(format!(
             "Merge a quads: {} pares unidos, {} no-quads omitidos",
             result.merged, result.skipped
@@ -3190,7 +3160,6 @@ impl App {
         self.draft_created.clear();
         self.draft_undo = None;
         self.conform = None;
-        self.recolor = true;
         self.toast(format!(
             "Triangulado: {before} caras -> {total} triangulos"
         ));
@@ -3330,7 +3299,6 @@ impl App {
         self.pending.clear();
         self.draft_created.clear();
         self.draft_undo = None;
-        self.recolor = true;
         self.toast(format!("Unidos {} vertices", removed));
     }
 
@@ -4113,7 +4081,6 @@ impl App {
 
     fn frame_model(&mut self) {
         self.cam.reset();
-        self.recolor = true;
         self.toast("Vista encuadrada");
     }
 
@@ -4151,7 +4118,7 @@ impl App {
         match mesh::load_file(&path) {
             Ok(m) => {
                 self.high = m;
-                self.recolor = true;
+                self.high_dirty = true;
                 self.conform = None;
                 self.retopo = Retopo::default();
                 self.history.clear();
@@ -4302,7 +4269,6 @@ impl App {
             MenuAction::ResetScene => {
                 self.clear_retopo();
                 self.cam.reset();
-                self.recolor = true;
                 self.menu = None;
             }
             MenuAction::Quit => self.quit = true,
@@ -4461,7 +4427,7 @@ impl App {
             if std::path::Path::new(hp).exists() {
                 if let Ok(mesh) = mesh::load_file(std::path::Path::new(hp)) {
                     self.high = mesh;
-                    self.recolor = true;
+                    self.high_dirty = true;
                     self.conform = None;
                 } else {
                     self.toast("La malla de referencia no carga; se usa el modelo por defecto");
@@ -4539,7 +4505,6 @@ impl App {
         self.selected_vert = None;
         self.dragging = None;
         self.pending.clear();
-        self.recolor = true;
         self.toast("Proyecto cargado");
     }
 
@@ -5253,9 +5218,9 @@ impl App {
     }
 
     fn draw_scene(&mut self, lay: Layout) {
-        if self.recolor {
+        if self.high_dirty {
             self.high_render = self.high.build_render_meshes(self.cam.position());
-            self.recolor = false;
+            self.high_dirty = false;
         }
 
         let camera = Camera3D {
@@ -8116,15 +8081,6 @@ fn draw_axis_gizmo(lay: Layout, cam: OrbitCam) {
     draw_circle_lines(origin.x, origin.y, 3.0, 1.0, alpha(ui::MUTED, 0.8));
 }
 
-// A tiny extension so mesh.rs can call into nothing (kept out of the public
-// surface of TriMesh).
-trait RecolorDummy {
-    fn recolor_dummy(&mut self);
-}
-impl RecolorDummy for TriMesh {
-    fn recolor_dummy(&mut self) {}
-}
-
 // ---------------------------------------------------------------------------
 // Fusion de triangulos en quads (clean-room, inspirada en el pipe observado
 // en TopoGun: extractPolyMesh -> mergePolyToQuad -> descartar no-quads).
@@ -9278,6 +9234,27 @@ mod tests {
         let high = dummy_mesh();
         let (verts, faces) = mesh::trace_ribbon(&high, &[vec3(0.0, 0.0, 0.0)], 0.2);
         assert!(verts.is_empty() && faces.is_empty());
+    }
+
+    #[test]
+    fn render_meshes_share_vertices_and_keep_triangles() {
+        let high = crate::mesh::generate_study_head();
+        let meshes = high.build_render_meshes(vec3(0.0, 0.0, 3.0));
+        assert!(!meshes.is_empty());
+        let mut total_tris = 0usize;
+        let mut total_verts = 0usize;
+        for m in &meshes {
+            assert!(m.vertices.len() <= 64_000, "drawcall demasiado grande");
+            assert!(m.indices.len() <= 230_000, "drawcall demasiado grande");
+            for &i in &m.indices {
+                assert!((i as usize) < m.vertices.len(), "indice fuera del drawcall");
+            }
+            total_tris += m.indices.len() / 3;
+            total_verts += m.vertices.len();
+        }
+        assert_eq!(total_tris, high.tri_count());
+        // Los vértices se comparten entre triángulos en vez de duplicarse.
+        assert!(total_verts < high.tri_count() * 3);
     }
 
     #[test]

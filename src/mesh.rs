@@ -643,8 +643,12 @@ impl Bvh {
             let c = positions[t[2] as usize][axis];
             (a + b + c) / 3.0
         };
-        order.sort_by(|a, b| center(*a).partial_cmp(&center(*b)).unwrap_or(std::cmp::Ordering::Equal));
         let mid = count / 2;
+        order.select_nth_unstable_by(mid, |a, b| {
+            center(*a)
+                .partial_cmp(&center(*b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let (lo, hi) = order.split_at_mut(mid);
         let left = self.build_node(lo, positions, tris, depth + 1);
         let right = self.build_node(hi, positions, tris, depth + 1);
@@ -744,9 +748,15 @@ impl TriMesh {
         let mut best = f32::INFINITY;
         let mut best_tri = usize::MAX;
         let mut best_uv = (0.0f32, 0.0f32);
-        let mut stack: Vec<u32> = Vec::with_capacity(64);
-        stack.push(0);
-        while let Some(ni) = stack.pop() {
+        // Pila fija: el BVH limita la profundidad, así las consultas no
+        // reservan memoria en cada fotograma.
+        let mut stack = [0u32; 96];
+        let mut top = 0usize;
+        stack[top] = 0;
+        top += 1;
+        while top > 0 {
+            top -= 1;
+            let ni = stack[top];
             let node = self.bvh.nodes[ni as usize];
             if !ray_aabb(origin, inv, node.min, node.max, best) {
                 continue;
@@ -763,8 +773,10 @@ impl TriMesh {
                     }
                 }
             } else {
-                stack.push(node.left as u32);
-                stack.push(node.right as u32);
+                stack[top] = node.left as u32;
+                top += 1;
+                stack[top] = node.right as u32;
+                top += 1;
             }
         }
         if best_tri == usize::MAX {
@@ -790,9 +802,13 @@ impl TriMesh {
         let mut best_d2 = f32::INFINITY;
         let mut best_pos = Vec3::ZERO;
         let mut best_tri = usize::MAX;
-        let mut stack: Vec<u32> = Vec::with_capacity(64);
-        stack.push(0);
-        while let Some(ni) = stack.pop() {
+        let mut stack = [0u32; 96];
+        let mut top = 0usize;
+        stack[top] = 0;
+        top += 1;
+        while top > 0 {
+            top -= 1;
+            let ni = stack[top];
             let node = self.bvh.nodes[ni as usize];
             if dist2_to_aabb(p, node.min, node.max) > best_d2 {
                 continue;
@@ -809,8 +825,33 @@ impl TriMesh {
                     }
                 }
             } else {
-                stack.push(node.left as u32);
-                stack.push(node.right as u32);
+                // Visitar primero el hijo más cercano y descartar el otro en
+                // cuanto su caja quede fuera del mejor punto encontrado: en
+                // mallas de millones de triángulos esto recorta mucho el
+                // recorrido de cada consulta.
+                let l = node.left as usize;
+                let r = node.right as usize;
+                let dl = dist2_to_aabb(p, self.bvh.nodes[l].min, self.bvh.nodes[l].max);
+                let dr = dist2_to_aabb(p, self.bvh.nodes[r].min, self.bvh.nodes[r].max);
+                if dl <= dr {
+                    if dr <= best_d2 {
+                        stack[top] = r as u32;
+                        top += 1;
+                    }
+                    if dl <= best_d2 {
+                        stack[top] = l as u32;
+                        top += 1;
+                    }
+                } else {
+                    if dl <= best_d2 {
+                        stack[top] = l as u32;
+                        top += 1;
+                    }
+                    if dr <= best_d2 {
+                        stack[top] = r as u32;
+                        top += 1;
+                    }
+                }
             }
         }
         if best_tri == usize::MAX {
@@ -838,39 +879,73 @@ impl TriMesh {
     }
 
     pub fn build_render_meshes(&self, camera: Vec3) -> Vec<Mesh> {
+        // Se comparte un vértice por posición en lugar de duplicarlo en cada
+        // triángulo, y cada drawcall aprovecha el índice u16 casi entero. Un
+        // modelo de millones de triángulos pasa de miles de drawcalls a unas
+        // decenas, sin copiar la malla entera a la GPU.
+        const VERT_BUDGET: usize = 64_000;
+        const INDEX_BUDGET: usize = 230_000;
+
         let mut meshes = Vec::new();
-        let mut vertices: Vec<Vertex> = Vec::new();
-        let mut indices: Vec<u16> = Vec::new();
-        for ti in 0..self.tris.len() {
-            let tri = self.tris[ti];
-            let tp = self.tri_pos(ti);
-            for k in 0..3 {
-                let vi = tri[k] as usize;
-                let n = self.normals[vi];
-                let col = clay_color(n, tp[k], camera);
-                vertices.push(Vertex {
-                    position: tp[k],
-                    uv: vec2(0.0, 0.0),
-                    color: col.into(),
-                    normal: vec4(n.x, n.y, n.z, 1.0),
-                });
-                indices.push((vertices.len() - 1) as u16);
+        let mut vertices: Vec<Vertex> = Vec::with_capacity(VERT_BUDGET.min(8192));
+        let mut indices: Vec<u16> = Vec::with_capacity(INDEX_BUDGET.min(self.tris.len() * 3));
+        let mut local: Vec<u32> = vec![u32::MAX; self.positions.len()];
+        let mut used: Vec<u32> = Vec::with_capacity(VERT_BUDGET);
+        let flush = |vertices: &mut Vec<Vertex>,
+                     indices: &mut Vec<u16>,
+                     used: &mut Vec<u32>,
+                     local: &mut [u32],
+                     meshes: &mut Vec<Mesh>| {
+            if indices.is_empty() {
+                return;
             }
-            if vertices.len() > 4200 {
-                meshes.push(Mesh {
-                    vertices: std::mem::take(&mut vertices),
-                    indices: std::mem::take(&mut indices),
-                    texture: None,
-                });
-            }
-        }
-        if !vertices.is_empty() {
             meshes.push(Mesh {
-                vertices,
-                indices,
+                vertices: std::mem::take(vertices),
+                indices: std::mem::take(indices),
                 texture: None,
             });
+            for &vi in used.iter() {
+                local[vi as usize] = u32::MAX;
+            }
+            used.clear();
+        };
+
+        for ti in 0..self.tris.len() {
+            let tri = self.tris[ti];
+            let mut new_verts = 0usize;
+            for &vi in &tri {
+                if local[vi as usize] == u32::MAX {
+                    new_verts += 1;
+                }
+            }
+            // Reserva hueco para este triángulo; si no cabe, se cierra el
+            // drawcall actual y se empieza otro con índices locales nuevos.
+            if indices.len() + 3 > INDEX_BUDGET || vertices.len() + new_verts > VERT_BUDGET {
+                flush(&mut vertices, &mut indices, &mut used, &mut local, &mut meshes);
+            }
+            for &vi in &tri {
+                let vi = vi as usize;
+                let li = local[vi];
+                let li = if li == u32::MAX {
+                    let li = vertices.len() as u16;
+                    local[vi] = li as u32;
+                    used.push(vi as u32);
+                    let n = self.normals[vi];
+                    let pos = self.positions[vi];
+                    vertices.push(Vertex {
+                        position: pos,
+                        uv: vec2(0.0, 0.0),
+                        color: clay_color(n, pos, camera).into(),
+                        normal: vec4(n.x, n.y, n.z, 1.0),
+                    });
+                    li
+                } else {
+                    li as u16
+                };
+                indices.push(li);
+            }
         }
+        flush(&mut vertices, &mut indices, &mut used, &mut local, &mut meshes);
         meshes
     }
 
@@ -1306,8 +1381,11 @@ pub fn load_file(path: &Path) -> Result<TriMesh, String> {
         "glb" => parse_glb(path)?,
         _ => return Err("Solo se admiten archivos .obj, .ply, .fbx, .stl, .off y .glb".to_string()),
     };
-    if positions.len() > 900_000 || tris.len() > 700_000 {
-        return Err("La malla es demasiado grande para esta versión (máx. ~700.000 triángulos)".to_string());
+    if positions.len() > 8_000_000 || tris.len() > 6_000_000 {
+        return Err(
+            "La malla es demasiado grande para esta versión (máx. ~6.000.000 triángulos y 8.000.000 vértices)"
+                .to_string(),
+        );
     }
     let name = explicit_name.unwrap_or_else(|| {
         path.file_stem()
@@ -1325,14 +1403,24 @@ pub fn load_file(path: &Path) -> Result<TriMesh, String> {
 fn parse_obj(path: &Path) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Option<String>), String> {
     let file = fs::File::open(path)
         .map_err(|e| format!("No se pudo abrir {}: {e}", path.display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut positions: Vec<Vec3> = Vec::new();
     let mut tris: Vec<[u32; 3]> = Vec::new();
     let mut object_name: Option<String> = None;
-    for (lineno, line) in reader.lines().enumerate() {
-        let lineno = lineno + 1;
-        let line = line
-            .map_err(|e| format!("{}: error de lectura en la línea {lineno}: {e}", path.display()))?;
+    // Una sola cadena y un solo vector reutilizados: en mallas de millones de
+    // líneas, reservar memoria por línea domina el tiempo de carga.
+    let mut line = String::new();
+    let mut idx: Vec<u32> = Vec::with_capacity(8);
+    let mut lineno = 0usize;
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("{}: error de lectura en la línea {}: {e}", path.display(), lineno + 1))?;
+        if read == 0 {
+            break;
+        }
+        lineno += 1;
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -1358,7 +1446,7 @@ fn parse_obj(path: &Path) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Option<String>), 
                 }
             }
             Some("f") => {
-                let mut idx: Vec<u32> = Vec::new();
+                idx.clear();
                 for token in parts {
                     let head = token.split('/').next().unwrap_or("");
                     if let Ok(raw) = head.parse::<i64>() {
@@ -1875,8 +1963,10 @@ fn parse_ply_ascii(
     text: &str,
     elems: &[PlyElem],
 ) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Option<String>), String> {
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let vcount = elems.iter().find(|e| e.name == "vertex").map(|e| e.count).unwrap_or(0);
+    let fcount = elems.iter().find(|e| e.name == "face").map(|e| e.count).unwrap_or(0);
+    let mut positions: Vec<Vec3> = Vec::with_capacity(vcount);
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(fcount);
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     for elem in elems {
         for _ in 0..elem.count {
@@ -1928,8 +2018,10 @@ fn parse_ply_binary(
     elems: &[PlyElem],
     big_endian: bool,
 ) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, Option<String>), String> {
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let vcount = elems.iter().find(|e| e.name == "vertex").map(|e| e.count).unwrap_or(0);
+    let fcount = elems.iter().find(|e| e.name == "face").map(|e| e.count).unwrap_or(0);
+    let mut positions: Vec<Vec3> = Vec::with_capacity(vcount);
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(fcount);
     let mut off = 0usize;
     for elem in elems {
         for _ in 0..elem.count {
@@ -1955,16 +2047,22 @@ fn parse_ply_binary(
                     return Err("PLY binario truncado".to_string());
                 }
                 let n = read_num(data, &mut off, cty, big_endian).max(0.0) as usize;
-                let mut idx: Vec<u32> = Vec::new();
-                for _ in 0..n {
+                // Abanico directo, sin un Vec por cara: en modelos grandes
+                // cada cara reservaba memoria y eso pesaba más que leer bytes.
+                let mut first = 0u32;
+                let mut prev = 0u32;
+                for k in 0..n {
                     if off + ity.size() > data.len() {
                         return Err("PLY binario truncado".to_string());
                     }
-                    idx.push(read_num(data, &mut off, ity, big_endian).max(0.0) as u32);
-                }
-                if idx.len() >= 3 {
-                    for k in 1..idx.len() - 1 {
-                        tris.push([idx[0], idx[k], idx[k + 1]]);
+                    let v = read_num(data, &mut off, ity, big_endian).max(0.0) as u32;
+                    if k == 0 {
+                        first = v;
+                    } else if k == 1 {
+                        prev = v;
+                    } else {
+                        tris.push([first, prev, v]);
+                        prev = v;
                     }
                 }
             } else {
