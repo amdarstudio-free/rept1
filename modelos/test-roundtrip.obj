@@ -1,0 +1,25 @@
+# Test OBJ para rept 1: índices negativos, vt, vn, grupos y nombre
+o CajaPrueba
+g grupo_principal
+mtllib inexistente.mtl
+usemtl TestMat
+v -1.0 -1.0 -1.0 1.0
+v 1.0 -1.0 -1.0
+v 1.0 1.0 -1.0
+v -1.0 1.0 -1.0
+v -1.0 -1.0 1.0
+v 1.0 -1.0 1.0
+v 1.0 1.0 1.0
+v -1.0 1.0 1.0
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+vt 0.0 1.0
+vn 0.0 0.0 -1.0
+vn 0.0 0.0 1.0
+vn 0.0 -1.0 0.0
+s 1
+f -8/1/1 -7/2/1 -6/3/1 -5/4/1
+f 4/1/2 3/2/2 2/3/2 1/4/2
+f 1//3 2//3 6//3 5//3
+f -3//1 -2//1 -1//1 -4//1
