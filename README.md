@@ -1,11 +1,11 @@
 # rept 1
 
 Herramienta de retopología *clean-room* escrita en Rust con macroquad.
-Versión **1.7.0**.
+Versión **1.8.0**.
 
-Quads pegados a la superficie, aristas rectas, simetría y trazado libre con
-lápiz. Carga mallas de hasta **6 millones de triángulos** manteniendo la
-interacción fluida.
+Quads pegados a la superficie, aristas rectas, simetría, trazado libre con
+lápiz y parche de rejilla. Carga mallas de hasta **6 millones de triángulos**
+manteniendo la interacción fluida.
 
 ## Compilar y ejecutar
 
@@ -37,10 +37,13 @@ Modelos de prueba incluidos en `modelos/`.
 
 - Botón derecho: orbitar. Rueda: zoom. Botón central / Shift: desplazar.
 - **1** Mover, **2** Dibujar, **T** Triángulo, **3** Borrar, **4** Elegir,
-  **5** Relajar, **P** Trazar.
+  **5** Relajar, **6** Rellenar, **7** Loop, **P** Trazar, **N** Parche.
 - **Dibujar**: 4 clics por quad. El punto se imanta al vértice más cercano y
   el clic lo reutiliza para unir la malla.
 - **Trazar**: dibuja con el lápiz sobre el modelo y pulsa *Ejecutar trazado*.
+- **Parche**: dibuja un lazo cerrado sobre el modelo; aparece una rejilla con
+  filas/columnas ajustables. Las flechas cambian filas y columnas, arrastra las
+  esquinas ámbar y pulsa **Enter** para confirmar.
 - **Ctrl+Z / Ctrl+Y**: deshacer / rehacer. **G**: rejilla.
 - **S**: simetría en X.
 

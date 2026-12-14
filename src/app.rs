@@ -81,6 +81,7 @@ const WATCHED_KEYS: &[KeyCode] = &[
     KeyCode::H,
     KeyCode::I,
     KeyCode::K,
+    KeyCode::N,
     KeyCode::O,
     KeyCode::P,
     KeyCode::R,
@@ -91,6 +92,10 @@ const WATCHED_KEYS: &[KeyCode] = &[
     KeyCode::X,
     KeyCode::Y,
     KeyCode::Z,
+    KeyCode::Left,
+    KeyCode::Right,
+    KeyCode::Up,
+    KeyCode::Down,
     KeyCode::Tab,
     KeyCode::Escape,
     KeyCode::Enter,
@@ -366,6 +371,7 @@ enum Tool {
     Fill,
     Loop,
     Trace,
+    Patch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -410,6 +416,7 @@ impl Tool {
             Tool::Fill => "Rellenar hueco",
             Tool::Loop => "Insertar loop",
             Tool::Trace => "Trazado libre",
+            Tool::Patch => "Parche de rejilla",
         }
     }
     fn short(&self) -> &'static str {
@@ -423,6 +430,7 @@ impl Tool {
             Tool::Fill => "Rellenar",
             Tool::Loop => "Loop",
             Tool::Trace => "Trazar",
+            Tool::Patch => "Parche",
         }
     }
     fn description(&self) -> &'static str {
@@ -436,6 +444,7 @@ impl Tool {
             Tool::Fill => "Haz clic en un borde de un hueco y después en el borde opuesto: se rellena con quads.",
             Tool::Loop => "Pasa el ratón por una arista y haz clic: el anillo se divide en tiras. Arriba a la izquierda ajustas el número de cortes.",
             Tool::Trace => "Dibuja con el lápiz sobre el modelo. Luego pulsa 'Ejecutar trazado' para generar quads siguiendo las líneas.",
+            Tool::Patch => "Dibuja un lazo cerrado sobre el modelo y se genera un parche de rejilla. Ajusta filas/columnas y pulsa Enter.",
         }
     }
 }
@@ -653,6 +662,20 @@ enum Modal {
 // Self test
 // ---------------------------------------------------------------------------
 
+/// Parche de rejilla generado a partir de un lazo cerrado dibujado sobre el
+/// modelo. Guarda las cuatro curvas de borde y la rejilla conformada para
+/// poder previsualizar, ajustar filas/columnas y confirmar con Enter.
+struct PatchPreview {
+    /// Esquinas en orden de recorrido (c0 -> c1 -> c2 -> c3).
+    corners: [Vec3; 4],
+    /// Curvas de borde pegadas al modelo: c0->c1, c1->c2, c2->c3, c3->c0.
+    arcs: [Vec<Vec3>; 4],
+    cols: usize,
+    rows: usize,
+    /// Rejilla (rows+1) x (cols+1) con posicion y normal sobre la superficie.
+    grid: Vec<Vec<(Vec3, Vec3)>>,
+}
+
 struct TestRun {
     frame: u32,
     start_yaw: f32,
@@ -666,6 +689,7 @@ struct TestRun {
     surface_step: Option<(bool, String)>,
     auto_step: Option<(bool, String)>,
     trace_step: Option<(bool, String)>,
+    patch_step: Option<(bool, String)>,
     join_step: Option<(bool, String)>,
     finished: bool,
 }
@@ -716,6 +740,13 @@ pub struct App {
     trace_last_screen: Option<Vec2>,
     /// Ancho de la cinta generada por un trazo, en unidades del modelo.
     trace_width: f32,
+    /// Trazo y previsualizacion del parche de rejilla (herramienta Parche).
+    patch_stroke: Vec<Vec3>,
+    patch_last_screen: Option<Vec2>,
+    patch_preview: Option<PatchPreview>,
+    patch_drag: Option<usize>,
+    patch_cols: usize,
+    patch_rows: usize,
     pending: Vec<u32>,
     draft_created: Vec<u32>,
     draft_undo: Option<Retopo>,
@@ -844,6 +875,12 @@ impl App {
             trace_current: Vec::new(),
             trace_last_screen: None,
             trace_width: 0.10,
+            patch_stroke: Vec::new(),
+            patch_last_screen: None,
+            patch_preview: None,
+            patch_drag: None,
+            patch_cols: 4,
+            patch_rows: 4,
             select_mode: SelectMode::Box,
             select_dropdown_open: false,
             strength_dropdown_open: false,
@@ -935,6 +972,7 @@ impl App {
                 surface_step: None,
                 auto_step: None,
                 trace_step: None,
+                patch_step: None,
                 join_step: None,
                 finished: false,
             });
@@ -1091,6 +1129,8 @@ impl App {
                 self.path_focus = false;
             } else if self.menu.is_some() {
                 self.menu = None;
+            } else if self.patch_preview.is_some() || !self.patch_stroke.is_empty() {
+                self.cancel_patch();
             } else {
                 self.cancel_draft();
                 self.dragging = None;
@@ -1137,6 +1177,30 @@ impl App {
             }
             if input.key(KeyCode::Key8) && !input.ctrl {
                 self.merge_to_quad();
+            }
+            if input.key(KeyCode::N) && !input.ctrl {
+                self.tool = Tool::Patch;
+                self.fill_pick = None;
+                self.cancel_draft();
+                self.cancel_patch();
+                self.toast("Parche: dibuja un lazo cerrado sobre el modelo");
+            }
+            if self.tool == Tool::Patch && self.patch_preview.is_some() {
+                if input.key(KeyCode::Enter) {
+                    self.commit_patch();
+                }
+                if input.key(KeyCode::Left) {
+                    self.adjust_patch(-1, 0);
+                }
+                if input.key(KeyCode::Right) {
+                    self.adjust_patch(1, 0);
+                }
+                if input.key(KeyCode::Up) {
+                    self.adjust_patch(0, 1);
+                }
+                if input.key(KeyCode::Down) {
+                    self.adjust_patch(0, -1);
+                }
             }
             if input.key(KeyCode::V) && !input.ctrl {
                 self.transfer_to_surface();
@@ -1526,6 +1590,34 @@ impl App {
                         self.finish_trace();
                     }
                 }
+                Tool::Patch => {
+                    // La tarjeta de filas/columnas no debe iniciar un lazo.
+                    let on_card = patch_card(&lay).contains(self.mouse);
+                    if input.lmb_pressed && !on_card {
+                        if let Some(i) = self.patch_handle_at(lay) {
+                            self.patch_drag = Some(i);
+                        } else if self.patch_preview.is_none() {
+                            self.patch_drag = None;
+                            self.patch_stroke.clear();
+                            self.patch_last_screen = None;
+                            self.sample_patch(lay);
+                        }
+                    } else if input.lmb_down && !on_card {
+                        if let Some(i) = self.patch_drag {
+                            if let Some(hit) = self.hover {
+                                self.set_patch_corner(i, hit.pos);
+                            }
+                        } else if self.patch_preview.is_none() {
+                            self.sample_patch(lay);
+                        }
+                    }
+                    if input.lmb_released
+                        && self.patch_drag.take().is_none()
+                        && self.patch_preview.is_none()
+                    {
+                        self.finish_patch_stroke();
+                    }
+                }
             }
             }
         } else {
@@ -1536,6 +1628,12 @@ impl App {
             if input.lmb_released {
                 self.dragging = None;
             }
+        }
+
+        if self.tool != Tool::Patch
+            && (self.patch_preview.is_some() || !self.patch_stroke.is_empty())
+        {
+            self.cancel_patch();
         }
 
         self.last_mouse = input.mouse;
@@ -2209,6 +2307,7 @@ impl App {
         self.pending.clear();
         self.draft_created.clear();
         self.draft_undo = None;
+        self.cancel_patch();
     }
 
     fn remove_vertices(&mut self, remove: &[usize]) {
@@ -3108,6 +3207,458 @@ impl App {
         self.trace_current.clear();
         self.trace_last_screen = None;
         self.toast(format!("Trazado: {added} quads pegados a la superficie"));
+    }
+
+    // -- parche de rejilla --------------------------------------------------
+
+    fn cancel_patch(&mut self) {
+        self.patch_stroke.clear();
+        self.patch_last_screen = None;
+        self.patch_preview = None;
+        self.patch_drag = None;
+    }
+
+    /// Añade al lazo en curso el punto del modelo bajo el ratón.
+    fn sample_patch(&mut self, lay: Layout) {
+        let Some(hit) = self.hover else { return };
+        let Some(sp) = self.cam.project(hit.pos, lay.view) else {
+            return;
+        };
+        if self
+            .patch_last_screen
+            .is_some_and(|last| last.distance(sp) < 2.5)
+        {
+            return;
+        }
+        let (pos, _) = self.trace_surface_point(hit.pos);
+        if self
+            .patch_stroke
+            .last()
+            .map(|p| p.distance(pos) < 0.003)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.patch_stroke.push(pos);
+        self.patch_last_screen = Some(sp);
+    }
+
+    /// Cierra el lazo: busca cuatro esquinas, guarda los cuatro bordes y
+    /// construye la rejilla previsualizada.
+    fn finish_patch_stroke(&mut self) {
+        self.patch_last_screen = None;
+        if self.patch_stroke.len() < 12 {
+            self.patch_stroke.clear();
+            return;
+        }
+        let stroke = self.patch_stroke.clone();
+        let normal = polygon_normal(&stroke);
+        let Some(idx) = patch_corner_indices(&stroke, normal) else {
+            self.patch_stroke.clear();
+            self.toast("El lazo es demasiado irregular: dibuja un contorno cerrado");
+            return;
+        };
+        let corners = [
+            stroke[idx[0]],
+            stroke[idx[1]],
+            stroke[idx[2]],
+            stroke[idx[3]],
+        ];
+        let mut arcs: [Vec<Vec3>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        arcs[0].extend_from_slice(&stroke[idx[0]..=idx[1]]);
+        arcs[1].extend_from_slice(&stroke[idx[1]..=idx[2]]);
+        arcs[2].extend_from_slice(&stroke[idx[2]..=idx[3]]);
+        arcs[3].extend_from_slice(&stroke[idx[3]..]);
+        arcs[3].extend_from_slice(&stroke[..=idx[0]]);
+        if arcs.iter().any(|a| a.len() < 2) {
+            self.patch_stroke.clear();
+            self.toast("El lazo no tiene cuatro lados claros");
+            return;
+        }
+        let mut preview = PatchPreview {
+            corners,
+            arcs,
+            cols: self.patch_cols.clamp(1, 12),
+            rows: self.patch_rows.clamp(1, 12),
+            grid: Vec::new(),
+        };
+        if !self.build_patch_grid(&mut preview) {
+            self.patch_stroke.clear();
+            self.toast("No se pudo generar el parche sobre la superficie");
+            return;
+        }
+        self.patch_cols = preview.cols;
+        self.patch_rows = preview.rows;
+        self.patch_stroke.clear();
+        self.patch_preview = Some(preview);
+        self.toast(format!(
+            "Parche {} x {} · arrastra esquinas · flechas ajustan filas/columnas · Enter confirma",
+            self.patch_cols, self.patch_rows
+        ));
+    }
+
+    /// Punto de rejilla pegado a la superficie. Usa el rayo en la dirección de
+    /// la normal y limita la distancia para no saltar a otra pared del modelo.
+    fn conform_grid_point(&self, p: Vec3, max_dist: f32) -> (Vec3, Vec3) {
+        match self.high.closest_point(p) {
+            Some(hit) => {
+                let n = hit.normal.normalize_or_zero();
+                let pos = self.conform_point(p, n, RETOPO_LIFT, max_dist);
+                let normal = self
+                    .high
+                    .closest_point(pos)
+                    .map(|h| h.normal)
+                    .unwrap_or(hit.normal);
+                (pos, normal)
+            }
+            None => (p, Vec3::Y),
+        }
+    }
+
+    /// Interpolación de Coons sobre los cuatro bordes dibujados, conformada a
+    /// la superficie. Así el parche sigue el contorno trazado y no un rectángulo.
+    fn build_patch_grid(&self, preview: &mut PatchPreview) -> bool {
+        if self.high.tri_count() == 0 {
+            return false;
+        }
+        let nc = preview.cols + 1;
+        let nr = preview.rows + 1;
+        let bottom = resample_arc(&preview.arcs[0], nc);
+        let right = resample_arc(&preview.arcs[1], nr);
+        let top_raw = resample_arc(&preview.arcs[2], nc);
+        let left_raw = resample_arc(&preview.arcs[3], nr);
+        if bottom.len() != nc || right.len() != nr || top_raw.len() != nc || left_raw.len() != nr {
+            return false;
+        }
+        let c0 = preview.corners[0];
+        let c1 = preview.corners[1];
+        let c2 = preview.corners[2];
+        let c3 = preview.corners[3];
+        let diag = c0.distance(c2).max(c1.distance(c3)).max(0.05);
+        let max_dist = diag * 0.6 + 0.05;
+        let mut grid: Vec<Vec<(Vec3, Vec3)>> = Vec::with_capacity(nr);
+        for r in 0..nr {
+            let v = r as f32 / (nr - 1) as f32;
+            let mut row = Vec::with_capacity(nc);
+            for c in 0..nc {
+                let u = c as f32 / (nc - 1) as f32;
+                // T y L se recorren al revés para que Coons use el mismo
+                // sentido en los cuatro lados.
+                let top = top_raw[nc - 1 - c];
+                let left = left_raw[nr - 1 - r];
+                let mut s = bottom[c] * (1.0 - v)
+                    + top * v
+                    + left * (1.0 - u)
+                    + right[r] * u;
+                s -= c0 * ((1.0 - u) * (1.0 - v))
+                    + c1 * (u * (1.0 - v))
+                    + c3 * ((1.0 - u) * v)
+                    + c2 * (u * v);
+                row.push(self.conform_grid_point(s, max_dist));
+            }
+            grid.push(row);
+        }
+        preview.grid = grid;
+        true
+    }
+
+    /// Ajusta filas/columnas del parche sin salir de la vista.
+    fn adjust_patch(&mut self, dcols: i32, drows: i32) {
+        let Some(mut p) = self.patch_preview.take() else {
+            self.patch_cols = (self.patch_cols as i32 + dcols).clamp(1, 12) as usize;
+            self.patch_rows = (self.patch_rows as i32 + drows).clamp(1, 12) as usize;
+            return;
+        };
+        p.cols = (p.cols as i32 + dcols).clamp(1, 12) as usize;
+        p.rows = (p.rows as i32 + drows).clamp(1, 12) as usize;
+        if self.build_patch_grid(&mut p) {
+            self.patch_cols = p.cols;
+            self.patch_rows = p.rows;
+            self.toast(format!("Parche {} x {}", p.cols, p.rows));
+        } else {
+            self.toast("No se pudo reconstruir el parche");
+        }
+        self.patch_preview = Some(p);
+    }
+
+    /// Arrastra una esquina del parche: el borde entero se deforma con un peso
+    /// que decae hacia la esquina opuesta, sin romper la continuidad.
+    fn set_patch_corner(&mut self, i: usize, target: Vec3) {
+        let Some(mut p) = self.patch_preview.take() else {
+            return;
+        };
+        let (pos, _) = self.trace_surface_point(target);
+        let delta = pos - p.corners[i];
+        let incident: [(usize, bool); 2] = match i {
+            0 => [(0, true), (3, false)],
+            1 => [(0, false), (1, true)],
+            2 => [(1, false), (2, true)],
+            3 => [(2, false), (3, true)],
+            _ => return,
+        };
+        for (ai, at_start) in incident {
+            let arc = &mut p.arcs[ai];
+            let n = arc.len();
+            for (k, q) in arc.iter_mut().enumerate() {
+                let t = if n <= 1 { 0.0 } else { k as f32 / (n - 1) as f32 };
+                let w = if at_start { 1.0 - t } else { t };
+                *q += delta * w;
+            }
+        }
+        p.corners[i] = pos;
+        if self.build_patch_grid(&mut p) {
+            self.patch_cols = p.cols;
+            self.patch_rows = p.rows;
+        }
+        self.patch_preview = Some(p);
+    }
+
+    fn patch_handle_at(&self, lay: Layout) -> Option<usize> {
+        let p = self.patch_preview.as_ref()?;
+        let mut best: Option<(f32, usize)> = None;
+        for (i, c) in p.corners.iter().enumerate() {
+            if let Some(sp) = self.cam.project(*c, lay.view) {
+                let d = sp.distance(self.mouse);
+                if d <= 15.0 && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                    best = Some((d, i));
+                }
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    fn patch_crosses_symmetry(&self, preview: &PatchPreview) -> bool {
+        let mut pos = false;
+        let mut neg = false;
+        for row in &preview.grid {
+            for (p, _) in row {
+                let a = self.axis_value(*p);
+                if a > SYM_PLANE_EPS {
+                    pos = true;
+                } else if a < -SYM_PLANE_EPS {
+                    neg = true;
+                }
+            }
+        }
+        pos && neg
+    }
+
+    /// Confirma el parche: suelda los puntos a la malla existente, crea los
+    /// quads y, si hay simetría, refleja el parche completo.
+    fn commit_patch(&mut self) {
+        let Some(preview) = self.patch_preview.take() else {
+            return;
+        };
+        self.patch_stroke.clear();
+        self.patch_last_screen = None;
+        self.patch_drag = None;
+        if self.high.tri_count() == 0 {
+            self.toast("No hay malla de referencia");
+            return;
+        }
+        let rows = preview.rows;
+        let cols = preview.cols;
+        if rows == 0 || cols == 0 || preview.grid.len() < 2 {
+            return;
+        }
+        let start = self.retopo.verts.len();
+        const WELD: f32 = 0.02;
+        let weld_sq = WELD * WELD;
+        let cell = |p: Vec3| -> (i32, i32, i32) {
+            (
+                (p.x / WELD).floor() as i32,
+                (p.y / WELD).floor() as i32,
+                (p.z / WELD).floor() as i32,
+            )
+        };
+        let mut weld: std::collections::HashMap<(i32, i32, i32), Vec<usize>> =
+            std::collections::HashMap::with_capacity(self.retopo.verts.len());
+        for (i, v) in self.retopo.verts.iter().enumerate() {
+            weld.entry(cell(v.pos)).or_default().push(i);
+        }
+        // Los vertices nuevos aun no estan en `retopo`; su soldadura se
+        // comprueba en un mapa aparte para no indexar fuera de rango.
+        let mut weld_new: std::collections::HashMap<(i32, i32, i32), Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut added: Vec<RVert> = Vec::new();
+        let mut index = vec![vec![0u32; cols + 1]; rows + 1];
+        for (r, slot_row) in index.iter_mut().enumerate() {
+            for (c, slot) in slot_row.iter_mut().enumerate() {
+                let (pos, normal) = preview.grid[r][c];
+                let key = cell(pos);
+                let mut best: Option<(f32, usize)> = None;
+                let mut best_new: Option<(f32, usize)> = None;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            let k = (key.0 + dx, key.1 + dy, key.2 + dz);
+                            if let Some(list) = weld.get(&k) {
+                                for &i in list {
+                                    let d = self.retopo.verts[i].pos.distance_squared(pos);
+                                    if d <= weld_sq
+                                        && best.map(|(bd, _)| d < bd).unwrap_or(true)
+                                    {
+                                        best = Some((d, i));
+                                    }
+                                }
+                            }
+                            if let Some(list) = weld_new.get(&k) {
+                                for &i in list {
+                                    let d = added[i].pos.distance_squared(pos);
+                                    if d <= weld_sq
+                                        && best_new.map(|(bd, _)| d < bd).unwrap_or(true)
+                                    {
+                                        best_new = Some((d, i));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let pick_existing = match (best, best_new) {
+                    (Some((d0, _)), Some((d1, _))) => d0 <= d1,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                *slot = if pick_existing {
+                    best.unwrap().1 as u32
+                } else if let Some((_, ai)) = best_new {
+                    (start + ai) as u32
+                } else {
+                    let ai = added.len();
+                    added.push(RVert { pos, normal });
+                    weld_new.entry(key).or_default().push(ai);
+                    (start + ai) as u32
+                };
+            }
+        }
+        let mut faces: Vec<[u32; 4]> = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut face = [
+                    index[r][c],
+                    index[r][c + 1],
+                    index[r + 1][c + 1],
+                    index[r + 1][c],
+                ];
+                let mut uniq = face;
+                uniq.sort_unstable();
+                if uniq[0] == uniq[1] || uniq[1] == uniq[2] || uniq[2] == uniq[3] {
+                    continue;
+                }
+                let pos_of = |i: u32| -> Vec3 {
+                    if (i as usize) < start {
+                        self.retopo.verts[i as usize].pos
+                    } else {
+                        added[i as usize - start].pos
+                    }
+                };
+                let normal_of = |i: u32| -> Vec3 {
+                    if (i as usize) < start {
+                        self.retopo.verts[i as usize].normal
+                    } else {
+                        added[i as usize - start].normal
+                    }
+                };
+                let pts = face.map(pos_of);
+                if quad_area(&pts) < 1e-8 {
+                    continue;
+                }
+                let n = estimate_quad_normal(&pts);
+                let reference = face
+                    .iter()
+                    .map(|&i| normal_of(i))
+                    .fold(Vec3::ZERO, |a, b| a + b);
+                if n.dot(reference) < 0.0 {
+                    face.reverse();
+                }
+                if self.retopo.has_face_set(&face) || faces.contains(&face) {
+                    continue;
+                }
+                faces.push(face);
+            }
+        }
+        if faces.is_empty() {
+            self.toast("El parche no aporta caras nuevas");
+            return;
+        }
+        let crosses = self.patch_crosses_symmetry(&preview);
+        self.push_undo_named("Parche de rejilla");
+        self.retopo.verts.extend(added);
+        self.retopo.faces.extend(faces.iter().map(|v| RFace { v: *v }));
+        if self.symmetry && !crosses {
+            self.mirror_patch_faces(&faces);
+        }
+        self.conform = None;
+        self.selected_faces.clear();
+        self.selected_edges.clear();
+        self.selected_verts.clear();
+        self.toast(format!(
+            "Parche: {} quads pegados a la superficie",
+            faces.len()
+        ));
+    }
+
+    /// Refleja las caras del parche reutilizando vértices espejo ya existentes
+    /// y pegando los nuevos a la superficie. El orden se invierte para que la
+    /// normal siga hacia fuera.
+    fn mirror_patch_faces(&mut self, faces: &[[u32; 4]]) {
+        if faces.is_empty() {
+            return;
+        }
+        let lookup = self.mirror_lookup();
+        let mut map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut added: Vec<RVert> = Vec::new();
+        let mut mirrored: Vec<[u32; 4]> = Vec::new();
+        for face in faces {
+            let mut m = [0u32; 4];
+            for k in 0..4 {
+                let idx = face[k];
+                if let Some(&v) = map.get(&idx) {
+                    m[k] = v;
+                    continue;
+                }
+                let v = self.retopo.verts[idx as usize].clone();
+                let mi = if self.on_plane(v.pos) {
+                    let mut p = v.pos;
+                    match self.sym_axis {
+                        SymAxis::X => p.x = 0.0,
+                        SymAxis::Y => p.y = 0.0,
+                        SymAxis::Z => p.z = 0.0,
+                    }
+                    self.retopo.verts[idx as usize].pos = p;
+                    idx
+                } else if let Some(j) = self.find_mirror(v.pos, &lookup) {
+                    j as u32
+                } else {
+                    // Simetría exacta: el vértice espejo es el reflejo del
+                    // original, sin volver a proyectarlo a la superficie.
+                    let ni = (self.retopo.verts.len() + added.len()) as u32;
+                    added.push(RVert {
+                        pos: self.mirror_pos(v.pos),
+                        normal: self.mirror_normal(v.normal),
+                    });
+                    ni
+                };
+                map.insert(idx, mi);
+                m[k] = mi;
+            }
+            m.reverse();
+            let mut uniq = m;
+            uniq.sort_unstable();
+            if uniq[0] != uniq[1]
+                && uniq[1] != uniq[2]
+                && uniq[2] != uniq[3]
+                && !self.retopo.has_face_set(&m)
+                && !mirrored.contains(&m)
+            {
+                mirrored.push(m);
+            }
+        }
+        self.retopo.verts.extend(added);
+        self.retopo
+            .faces
+            .extend(mirrored.iter().map(|v| RFace { v: *v }));
     }
 
     /// Fusiona triangulos adyacentes en quads. Es una operacion con undo
@@ -4911,6 +5462,92 @@ impl App {
                     }
                     self.trace_strokes.clear();
                 }
+                96 => {
+                    // Parche de rejilla: un lazo cerrado genera una rejilla
+                    // conformada y al confirmar los quads quedan pegados.
+                    self.tool = Tool::Patch;
+                    self.patch_cols = 4;
+                    self.patch_rows = 4;
+                    let mut stroke = Vec::new();
+                    let n = 64;
+                    for i in 0..n {
+                        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                        // Superelipse: un lazo casi rectangular, como el que se
+                        // dibuja a mano, para que las cuatro esquinas existan.
+                        let cx = a.cos();
+                        let cy = a.sin();
+                        let x = 0.42 * cx.signum() * cx.abs().powf(0.35);
+                        let y = 0.10 + 0.46 * cy.signum() * cy.abs().powf(0.35);
+                        let origin = vec3(x, y, 3.0);
+                        if let Some(hit) = self.high.raycast(origin, vec3(0.0, 0.0, -1.0)) {
+                            stroke.push(
+                                hit.pos + hit.normal.normalize_or_zero() * RETOPO_LIFT,
+                            );
+                        }
+                    }
+                    let demo = stroke.clone();
+                    self.patch_stroke = stroke;
+                    self.finish_patch_stroke();
+                    let preview_ok = self.patch_preview.is_some();
+                    let before = self.retopo.faces.len();
+                    self.commit_patch();
+                    let after = self.retopo.faces.len();
+                    let mut off_surface = 0usize;
+                    let mut inverted = 0usize;
+                    let mut worst = 0.0f32;
+                    for f in self.retopo.faces.iter().skip(before) {
+                        let p = |i: u32| self.retopo.verts[i as usize].pos;
+                        let (a, b, c, d) = (p(f.v[0]), p(f.v[1]), p(f.v[2]), p(f.v[3]));
+                        let center = (a + b + c + d) * 0.25;
+                        for corner in [a, b, c, d] {
+                            match self.high.closest_point(corner) {
+                                Some(h) => {
+                                    let d = (corner - h.pos).length();
+                                    worst = worst.max(d);
+                                    if d > 0.02 {
+                                        off_surface += 1;
+                                    }
+                                }
+                                None => off_surface += 1,
+                            }
+                        }
+                        if let Some(h) = self.high.closest_point(center) {
+                            let nrm = (b - a).cross(c - a) + (c - a).cross(d - a);
+                            if nrm.dot(h.normal) < 0.0 {
+                                inverted += 1;
+                            }
+                        }
+                    }
+                    let expected = self.patch_rows * self.patch_cols;
+                    let added = after - before;
+                    let passed = preview_ok
+                        && added * 2 >= expected
+                        && off_surface == 0
+                        && inverted == 0;
+                    if let Some(test) = self.test.as_mut() {
+                        test.patch_step = Some((
+                            passed,
+                            format!(
+                                "parche de rejilla: {} -> {} quads de {}, esquinas fuera {:.3}, al revés: {}",
+                                before, after, expected, worst, inverted
+                            ),
+                        ));
+                    }
+                    // Deja una previsualización viva para la captura final:
+                    // así se ven las esquinas arrastrables y la tarjeta.
+                    self.patch_stroke = demo;
+                    self.finish_patch_stroke();
+                }
+                97 => {
+                    // Con la previsualización ya dibujada en pantalla, guardar
+                    // la captura si se pidió.
+                    if let Some(shot) = self.shot_path.clone() {
+                        if !self.shot_done {
+                            self.save_screenshot(&shot);
+                            self.shot_done = true;
+                        }
+                    }
+                }
                 100 => {
                     // Auto malla: debe reemplazar la retopo y dejar las caras
                     // pegadas a la superficie, todas mirando hacia fuera.
@@ -4994,13 +5631,8 @@ impl App {
                     }
                 }
                 95 => {
-                    // Si se pidio captura ademas de la prueba, guardarla con el loop ya hecho.
-                    if let Some(shot) = self.shot_path.clone() {
-                        if !self.shot_done {
-                            self.save_screenshot(&shot);
-                            self.shot_done = true;
-                        }
-                    }
+                    // La captura se toma en el paso del parche, cuando la
+                    // previsualización de rejilla y su tarjeta ya están vivas.
                     let count = self.last_hud_elements;
                     if let Some(test) = self.test.as_mut() {
                         let passed = count >= 8;
@@ -5077,12 +5709,16 @@ impl App {
                 .trace_step
                 .clone()
                 .unwrap_or((false, "no se ejecutó el trazado libre".to_string()));
+            let (patch_ok, patch_detail) = t
+                .patch_step
+                .clone()
+                .unwrap_or((false, "no se generó el parche de rejilla".to_string()));
             let (join_ok, join_detail) = t
                 .join_step
                 .clone()
                 .unwrap_or((false, "no se comprobó el imán de unión".to_string()));
             let json = format!(
-                "{{\"version\":1,\"steps\":[{{\"step\":\"move\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"act\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"join\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"loop\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"weld\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"insert\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"surface\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"auto\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"trace\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"hud\",\"passed\":{},\"detail\":\"{}\"}}]}}",
+                "{{\"version\":1,\"steps\":[{{\"step\":\"move\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"act\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"join\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"loop\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"weld\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"insert\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"surface\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"auto\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"trace\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"patch\",\"passed\":{},\"detail\":\"{}\"}},{{\"step\":\"hud\",\"passed\":{},\"detail\":\"{}\"}}]}}",
                 move_ok,
                 json_escape(&move_detail),
                 act_ok,
@@ -5101,6 +5737,8 @@ impl App {
                 json_escape(&auto_detail),
                 trace_ok,
                 json_escape(&trace_detail),
+                patch_ok,
+                json_escape(&patch_detail),
                 hud_ok,
                 json_escape(&hud_detail)
             );
@@ -5185,7 +5823,8 @@ impl App {
         // propio pegado al punto/arista real. Sobre paneles y tarjetas se
         // mantiene el puntero normal para poder pulsar botones.
         let over_card = trace_card(&lay).contains(self.mouse)
-            || loop_cuts_card(&lay).contains(self.mouse);
+            || loop_cuts_card(&lay).contains(self.mouse)
+            || patch_card(&lay).contains(self.mouse);
         let hide_cursor = lay.view.contains(self.mouse)
             && !over_card
             && self.modal.is_none()
@@ -5457,6 +6096,44 @@ impl App {
             }
             for w in self.trace_current.windows(2) {
                 draw_line_3d(w[0], w[1], alpha(ui::AMBER, 1.0));
+            }
+        }
+
+        // Parche de rejilla: lazo en curso y rejilla conformada lista para
+        // confirmar. Las líneas siguen la superficie, no un plano recto.
+        for w in self.patch_stroke.windows(2) {
+            draw_line_3d(w[0], w[1], alpha(ui::AMBER, 1.0));
+        }
+        if let Some(p) = self.patch_preview.as_ref() {
+            let at = |r: usize, c: usize| -> Vec3 {
+                let (pos, n) = p.grid[r][c];
+                pos + n.normalize_or_zero() * 0.004
+            };
+            for r in 0..=p.rows {
+                for c in 0..p.cols {
+                    draw_line_3d(at(r, c), at(r, c + 1), alpha(ui::ACCENT, 0.55));
+                }
+            }
+            for c in 0..=p.cols {
+                for r in 0..p.rows {
+                    draw_line_3d(at(r, c), at(r + 1, c), alpha(ui::ACCENT, 0.55));
+                }
+            }
+            for c in 0..p.cols {
+                draw_line_3d(at(0, c), at(0, c + 1), alpha(ui::ACCENT, 1.0));
+                draw_line_3d(
+                    at(p.rows, c),
+                    at(p.rows, c + 1),
+                    alpha(ui::ACCENT, 1.0),
+                );
+            }
+            for r in 0..p.rows {
+                draw_line_3d(at(r, 0), at(r + 1, 0), alpha(ui::ACCENT, 1.0));
+                draw_line_3d(
+                    at(r, p.cols),
+                    at(r + 1, p.cols),
+                    alpha(ui::ACCENT, 1.0),
+                );
             }
         }
 
@@ -6048,6 +6725,7 @@ impl App {
             Tool::Fill => 9.0,
             Tool::Loop => 9.0,
             Tool::Trace => 5.0,
+            Tool::Patch => 6.0,
         };
         let snap = self.cursor_snap();
         let fill = match snap {
@@ -6302,10 +6980,11 @@ impl App {
             (Tool::Fill, "6", 5),
             (Tool::Loop, "7", 6),
             (Tool::Trace, "P", 8),
+            (Tool::Patch, "N", 9),
         ];
         let mut tooltip: Option<(String, Vec2)> = None;
         for (tool, key, icon) in tools {
-            let r = Rect::new(bx, y, bw, 58.0);
+            let r = Rect::new(bx, y, bw, 52.0);
             let hovered = r.contains(self.mouse);
             let selected = self.tool == tool;
             if selected {
@@ -6314,7 +6993,7 @@ impl App {
             } else if hovered {
                 ui::round_rect(r, 7.0, ui::PANEL_HOVER);
             }
-            let c = vec2(r.x + r.w * 0.5, r.y + 23.0);
+            let c = vec2(r.x + r.w * 0.5, r.y + 21.0);
             let col = if selected {
                 ui::ACCENT
             } else if hovered {
@@ -6331,20 +7010,22 @@ impl App {
                 5 => ui::icon_fill(c, 20.0, col),
                 6 => ui::icon_loop(c, 20.0, col),
                 8 => ui::icon_pencil(c, 20.0, col),
+                9 => ui::icon_grid(c, 19.0, col),
                 _ => ui::icon_tri(c, 20.0, col),
             }
-            ui::text_center(font, tool.short(), r.x + r.w * 0.5, r.y + 50.0, 12.0, col);
+            ui::text_center(font, tool.short(), r.x + r.w * 0.5, r.y + 45.0, 12.0, col);
             ui::text_right(font, key, r.x + r.w - 5.0, r.y + 14.0, 10.0, alpha(col, 0.6));
             if input.lmb_pressed && hovered {
                 self.tool = tool;
                 self.cancel_draft();
+                self.cancel_patch();
                 self.selected_vert = None;
                 self.fill_pick = None;
             }
             if hovered {
                 tooltip = Some((format!("{}  ·  tecla {}", tool.label(), key), vec2(r.x + r.w + 8.0, r.y + 18.0)));
             }
-            y += 62.0;
+            y += 56.0;
         }
 
         y += 4.0;
@@ -6703,7 +7384,7 @@ impl App {
         ui::tracked(font, "HERRAMIENTA", x, y, 9.0, ui::MUTED, 1.0);
         y += 22.0;
         ui::text(font, self.tool.label(), x, y, 14.0, ui::TEXT);
-        ui::text_right(font, &format!("tecla {}", match self.tool { Tool::Move => "1", Tool::Draw => "2", Tool::Erase => "3", Tool::Select => "4", Tool::Relax => "5", Tool::Fill => "6", Tool::Loop => "7", Tool::Trace => "P", Tool::Tri => "T" }), x + w, y - 1.0, 9.0, ui::MUTED);
+        ui::text_right(font, &format!("tecla {}", match self.tool { Tool::Move => "1", Tool::Draw => "2", Tool::Erase => "3", Tool::Select => "4", Tool::Relax => "5", Tool::Fill => "6", Tool::Loop => "7", Tool::Trace => "P", Tool::Patch => "N", Tool::Tri => "T" }), x + w, y - 1.0, 9.0, ui::MUTED);
         y += 18.0;
         for line in ui::wrap(font, self.tool.description(), 10.0, w) {
             ui::text(font, &line, x, y, 10.0, ui::TEXT_SOFT);
@@ -6910,6 +7591,8 @@ impl App {
             Tool::Fill => "Clic en un borde del hueco, luego en el borde opuesto · Esc cancela".to_string(),
             Tool::Loop => format!("Clic en una arista: {} corte(s) · Ajusta los cortes arriba a la izquierda · RMB: orbitar · Rueda: zoom", self.loop_cuts),
             Tool::Trace => "Mantén pulsado y dibuja sobre el modelo · Ejecutar trazado arriba a la izquierda".to_string(),
+            Tool::Patch if self.patch_preview.is_some() => "Flechas: filas/columnas · arrastra esquinas · Enter confirma · Esc cancela".to_string(),
+            Tool::Patch => "Mantén pulsado y dibuja un lazo cerrado sobre el modelo · N activa Parche".to_string(),
         };
         if self.guide_mode {
             hint = "Modo guías: clic para marcar centros · J aplica el flujo · 9 sale".to_string();
@@ -7025,6 +7708,132 @@ impl App {
             self.hud_elements += 6;
         }
 
+        // Tarjeta del parche de rejilla: filas, columnas, confirmar y cancelar.
+        if self.tool == Tool::Patch {
+            let card = patch_card(&lay);
+            ui::round_rect(card, 5.0, Color::new(0.02, 0.04, 0.05, 0.72));
+            ui::round_rect_outline(card, 5.0, 1.0, ui::BORDER);
+            ui::text(font, "PARCHE", card.x + 12.0, card.y + 22.0, 8.5, ui::MUTED);
+            ui::text(font, "FILAS", card.x + 72.0, card.y + 22.0, 8.5, ui::MUTED);
+            if ui::button(
+                font,
+                Rect::new(card.x + 112.0, card.y + 5.0, 24.0, 24.0),
+                "-",
+                ButtonKind::Ghost,
+                self.mouse,
+                input.lmb_pressed,
+            ) {
+                if self.patch_preview.is_some() {
+                    self.adjust_patch(0, -1);
+                } else {
+                    self.patch_rows = self.patch_rows.saturating_sub(1).max(1);
+                }
+            }
+            ui::text_center(
+                font,
+                &self.patch_rows.to_string(),
+                card.x + 138.0,
+                card.y + 22.0,
+                11.0,
+                ui::TEXT,
+            );
+            if ui::button(
+                font,
+                Rect::new(card.x + 160.0, card.y + 5.0, 24.0, 24.0),
+                "+",
+                ButtonKind::Ghost,
+                self.mouse,
+                input.lmb_pressed,
+            ) {
+                if self.patch_preview.is_some() {
+                    self.adjust_patch(0, 1);
+                } else {
+                    self.patch_rows = (self.patch_rows + 1).min(12);
+                }
+            }
+            ui::text(font, "COLS", card.x + 196.0, card.y + 22.0, 8.5, ui::MUTED);
+            if ui::button(
+                font,
+                Rect::new(card.x + 236.0, card.y + 5.0, 24.0, 24.0),
+                "-",
+                ButtonKind::Ghost,
+                self.mouse,
+                input.lmb_pressed,
+            ) {
+                if self.patch_preview.is_some() {
+                    self.adjust_patch(-1, 0);
+                } else {
+                    self.patch_cols = self.patch_cols.saturating_sub(1).max(1);
+                }
+            }
+            ui::text_center(
+                font,
+                &self.patch_cols.to_string(),
+                card.x + 262.0,
+                card.y + 22.0,
+                11.0,
+                ui::TEXT,
+            );
+            if ui::button(
+                font,
+                Rect::new(card.x + 284.0, card.y + 5.0, 24.0, 24.0),
+                "+",
+                ButtonKind::Ghost,
+                self.mouse,
+                input.lmb_pressed,
+            ) {
+                if self.patch_preview.is_some() {
+                    self.adjust_patch(1, 0);
+                } else {
+                    self.patch_cols = (self.patch_cols + 1).min(12);
+                }
+            }
+            if ui::button(
+                font,
+                Rect::new(card.x + 310.0, card.y + 5.0, 120.0, 24.0),
+                "Confirmar",
+                ButtonKind::Ghost,
+                self.mouse,
+                input.lmb_pressed,
+            ) {
+                if self.patch_preview.is_some() {
+                    self.commit_patch();
+                } else {
+                    self.toast("Dibuja un lazo cerrado sobre el modelo");
+                }
+            }
+            if ui::button(
+                font,
+                Rect::new(card.x + 438.0, card.y + 5.0, 110.0, 24.0),
+                "Cancelar  Esc",
+                ButtonKind::Ghost,
+                self.mouse,
+                input.lmb_pressed,
+            ) {
+                self.cancel_patch();
+                self.toast("Parche cancelado");
+            }
+            self.hud_elements += 8;
+
+            // Esquinas arrastrables del parche.
+            if let Some(p) = self.patch_preview.as_ref() {
+                for c in p.corners.iter() {
+                    if let Some(sp) = self.cam.project(*c, lay.view) {
+                        let hot = self.mouse.distance(sp) <= 15.0;
+                        let r = if hot { 7.5 } else { 5.5 };
+                        draw_circle(sp.x, sp.y, r, alpha(ui::AMBER, 1.0));
+                        draw_circle_lines(
+                            sp.x,
+                            sp.y,
+                            r,
+                            1.5,
+                            Color::new(1.0, 1.0, 1.0, 0.9),
+                        );
+                    }
+                }
+            }
+        }
+
         // Empty-state help pill.
         if self.retopo.faces.is_empty() {
             let msg = match self.tool {
@@ -7043,6 +7852,7 @@ impl App {
                 Tool::Fill => "Dibuja quads primero (2), luego rellena el hueco con un clic en cada borde".to_string(),
                 Tool::Loop => "Dibuja quads primero (2), luego inserta un loop sobre una arista".to_string(),
                 Tool::Trace => "Dibuja con el lápiz sobre el modelo y pulsa Ejecutar trazado".to_string(),
+                Tool::Patch => "Dibuja un lazo cerrado para generar un parche de rejilla".to_string(),
             };
             let w = ui::text_w(font, &msg, 10.5) + 34.0;
             let r = Rect::new(v.x + v.w * 0.5 - w * 0.5, v.y + v.h - 62.0, w, 30.0);
@@ -7534,8 +8344,8 @@ impl App {
             ("RMB / Alt+LMB", "Orbitar"),
             ("Ctrl+RMB vertical", "Crecer / encoger selección"),
             ("MMB / Rueda", "Desplazar / Zoom"),
-            ("R", "Relajar malla"),
-            ("1-7", "Mover, dibujar, borrar, elegir, relajar, rellenar, loop"),
+            ("1-7 / T", "Herramientas de malla y triángulo"),
+            ("P / N", "Trazado libre / parche"),
             ("Supr / D / C / K", "Borrar, dividir, colapsar, insertar punto"),
             ("Doble clic arista", "Loop de caras"),
             ("F / G / S / X", "Encuadrar, rejilla, simetría, eje"),
@@ -7821,6 +8631,119 @@ fn loop_cuts_card(lay: &Layout) -> Rect {
 /// Tarjeta flotante del trazado libre: ancho de la cinta y acciones.
 fn trace_card(lay: &Layout) -> Rect {
     Rect::new(lay.view.x + 14.0, lay.view.y + 64.0, 396.0, 34.0)
+}
+
+/// Tarjeta flotante del parche de rejilla: filas/columnas y confirmar.
+fn patch_card(lay: &Layout) -> Rect {
+    Rect::new(lay.view.x + 14.0, lay.view.y + 64.0, 560.0, 34.0)
+}
+
+/// Normal aproximada del polígono definido por un lazo (método de Newell).
+fn polygon_normal(points: &[Vec3]) -> Vec3 {
+    let n = points.len();
+    if n < 3 {
+        return Vec3::Y;
+    }
+    let mut acc = Vec3::ZERO;
+    for i in 0..n {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        acc.x += (a.y - b.y) * (a.z + b.z);
+        acc.y += (a.z - b.z) * (a.x + b.x);
+        acc.z += (a.x - b.x) * (a.y + b.y);
+    }
+    let normal = acc.normalize_or_zero();
+    if normal.length_squared() > 0.5 {
+        normal
+    } else {
+        Vec3::Y
+    }
+}
+
+/// Elige cuatro esquinas del lazo: el punto más lejano del centro en cada
+/// cuadrante del plano tangente. Devuelve sus índices ordenados a lo largo del
+/// trazo para poder partir el contorno en cuatro lados.
+fn patch_corner_indices(stroke: &[Vec3], normal: Vec3) -> Option<[usize; 4]> {
+    if stroke.len() < 12 {
+        return None;
+    }
+    let mut center = Vec3::ZERO;
+    for p in stroke {
+        center += *p;
+    }
+    center /= stroke.len() as f32;
+    let n = normal.normalize_or_zero();
+    let mut t = n.cross(Vec3::Y);
+    if t.length_squared() < 1e-4 {
+        t = n.cross(Vec3::X);
+    }
+    let t = t.normalize_or_zero();
+    let b = n.cross(t).normalize_or_zero();
+    if t.length_squared() < 0.5 || b.length_squared() < 0.5 {
+        return None;
+    }
+    let mut best = [usize::MAX; 4];
+    let mut best_r = [0.0f32; 4];
+    for (i, p) in stroke.iter().enumerate() {
+        let d = *p - center;
+        let ang = d.dot(b).atan2(d.dot(t));
+        let q = (((ang + std::f32::consts::PI) / std::f32::consts::FRAC_PI_2).floor()
+            as i32)
+            .clamp(0, 3) as usize;
+        let r = d.length_squared();
+        if r > best_r[q] {
+            best_r[q] = r;
+            best[q] = i;
+        }
+    }
+    if best.contains(&usize::MAX) {
+        return None;
+    }
+    let mut idx = best;
+    idx.sort_unstable();
+    if idx[0] == idx[1] || idx[1] == idx[2] || idx[2] == idx[3] || idx[0] == idx[3] {
+        return None;
+    }
+    Some(idx)
+}
+
+/// Remuestrea una polilínea a `n` puntos repartidos por longitud de arco,
+/// conservando los extremos.
+fn resample_arc(arc: &[Vec3], n: usize) -> Vec<Vec3> {
+    if arc.is_empty() || n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![arc[0]];
+    }
+    if arc.len() == 1 {
+        return vec![arc[0]; n];
+    }
+    let mut cum = Vec::with_capacity(arc.len());
+    cum.push(0.0f32);
+    for i in 1..arc.len() {
+        cum.push(cum[i - 1] + arc[i].distance(arc[i - 1]));
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total <= 1e-6 {
+        return vec![arc[0]; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut j = 0usize;
+    for k in 0..n {
+        let target = total * k as f32 / (n - 1) as f32;
+        while j + 2 < arc.len() && cum[j + 1] < target {
+            j += 1;
+        }
+        let a = arc[j];
+        let b = arc[j + 1];
+        let seg = (cum[j + 1] - cum[j]).max(1e-9);
+        let t = ((target - cum[j]) / seg).clamp(0.0, 1.0);
+        out.push(a.lerp(b, t));
+    }
+    out[0] = arc[0];
+    out[n - 1] = *arc.last().unwrap();
+    out
 }
 
 fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
