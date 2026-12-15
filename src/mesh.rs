@@ -1047,8 +1047,9 @@ fn smooth_polyline(points: &mut [Vec3]) {
 ///   cuadrados y el trazado marca la dirección de la malla.
 /// - Cada estación se parte en dos vértices (izquierda/derecha) sobre el plano
 ///   tangente y ambos se pegan a la superficie con `closest_point`.
-/// - El ancho se adapta: donde el trazo gira rápido la cinta se estrecha para
-///   que no se pliegue ni se monte sobre sí misma.
+/// - El ancho es constante: los laterales quedan rectos. Donde los dos lados
+///   caen en el mismo punto (cresta o pliegue) la estación se cierra y la cinta
+///   sigue como triángulo, sin dejar huecos ni vértices sueltos.
 pub fn trace_ribbon(
     high: &TriMesh,
     stroke: &[Vec3],
@@ -1100,9 +1101,10 @@ pub fn trace_ribbon(
     // Ancho constante: la cinta mantiene los laterales rectos y los quads
     // regulares. Si un giro muy cerrado la monta sobre sí misma, es preferible
     // a que los lados cambien de grosor.
-    let widths = vec![width; n];
 
-    let mut verts = Vec::with_capacity(n * 2);
+    let mut verts: Vec<(Vec3, Vec3)> = Vec::with_capacity(n * 2);
+    let mut left: Vec<u32> = Vec::with_capacity(n);
+    let mut right: Vec<u32> = Vec::with_capacity(n);
     for i in 0..n {
         let normal = normals[i];
         let mut side = normal.cross(tangents[i]);
@@ -1110,25 +1112,48 @@ pub fn trace_ribbon(
             side = normal.cross(Vec3::X);
         }
         let side = side.normalize_or_zero();
-        let half = widths[i.max(0).min(n - 1)] * 0.5;
+        let half = width * 0.5;
         let p = points[i];
-        for q in [p + side * half, p - side * half] {
+        let project = |q: Vec3| -> (Vec3, Vec3) {
             match high.closest_point(q) {
                 Some(h) => {
                     let hn = h.normal.normalize_or_zero();
-                    verts.push((h.pos + hn * RETOPO_LIFT, h.normal));
+                    (h.pos + hn * RETOPO_LIFT, h.normal)
                 }
-                None => verts.push((q + normal * RETOPO_LIFT, normal)),
+                None => (q + normal * RETOPO_LIFT, normal),
             }
-        }
+        };
+        let pa = project(p + side * half);
+        let pb = project(p - side * half);
+        let a = verts.len() as u32;
+        verts.push(pa);
+        let b = verts.len() as u32;
+        verts.push(pb);
+        // Si los dos lados caen en el mismo punto de la superficie (cresta,
+        // pliegue o borde), la estacion se cierra en un solo vertice: la cinta
+        // pasa a triangulo en vez de dejar la celda vacia con puntos sueltos.
+        let (li, ri) = if pa.0.distance_squared(pb.0) < 1e-10 {
+            verts.pop();
+            (a, a)
+        } else {
+            (a, b)
+        };
+        left.push(li);
+        right.push(ri);
     }
 
     let mut faces = Vec::with_capacity(n - 1);
     for i in 0..n - 1 {
-        let l0 = (i * 2) as usize;
-        let r0 = l0 + 1;
-        let l1 = l0 + 2;
-        let r1 = l0 + 3;
+        let (l0, r0, r1, l1) = (
+            left[i] as usize,
+            right[i] as usize,
+            right[i + 1] as usize,
+            left[i + 1] as usize,
+        );
+        // Los dos extremos cerrados: la celda no aporta superficie.
+        if l0 == r0 && l1 == r1 {
+            continue;
+        }
         let a = verts[l0].0;
         let b = verts[r0].0;
         let c = verts[r1].0;
@@ -1148,6 +1173,30 @@ pub fn trace_ribbon(
             [l0 as u32, r0 as u32, r1 as u32, l1 as u32]
         };
         faces.push(face);
+    }
+    // Nunca devolver vertices que ninguna cara usa: se verian como puntos
+    // sueltos y el usuario creeria que el trazado no creo la malla.
+    let mut used = vec![false; verts.len()];
+    for f in &faces {
+        for &i in f {
+            used[i as usize] = true;
+        }
+    }
+    if used.iter().any(|u| !u) {
+        let mut remap = vec![0u32; verts.len()];
+        let mut kept: Vec<(Vec3, Vec3)> = Vec::with_capacity(verts.len());
+        for (i, v) in verts.into_iter().enumerate() {
+            if used[i] {
+                remap[i] = kept.len() as u32;
+                kept.push(v);
+            }
+        }
+        for f in faces.iter_mut() {
+            for i in f.iter_mut() {
+                *i = remap[*i as usize];
+            }
+        }
+        verts = kept;
     }
     (verts, faces)
 }

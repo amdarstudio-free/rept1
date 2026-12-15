@@ -3462,13 +3462,33 @@ impl App {
             return;
         }
         let start = self.retopo.verts.len();
-        const WELD: f32 = 0.02;
-        let weld_sq = WELD * WELD;
+        // La soldadura se mide contra el espaciado real de la rejilla. Con un
+        // radio fijo (0.02) un parche pequeno o denso fusiona esquinas vecinas:
+        // las caras se descartan por indices repetidos y solo quedan puntos
+        // sueltos. Un radio relativo mantiene las caras y sigue uniendo el
+        // parche a los vertices existentes cuando el lazo pasa por encima.
+        let mut min_spacing = f32::INFINITY;
+        for r in 0..=rows {
+            for c in 0..=cols {
+                let p = preview.grid[r][c].0;
+                if c < cols {
+                    min_spacing = min_spacing.min(p.distance(preview.grid[r][c + 1].0));
+                }
+                if r < rows {
+                    min_spacing = min_spacing.min(p.distance(preview.grid[r + 1][c].0));
+                }
+            }
+        }
+        if !min_spacing.is_finite() {
+            min_spacing = 0.02;
+        }
+        let weld = (min_spacing * 0.30).clamp(0.001, 0.02);
+        let weld_sq = weld * weld;
         let cell = |p: Vec3| -> (i32, i32, i32) {
             (
-                (p.x / WELD).floor() as i32,
-                (p.y / WELD).floor() as i32,
-                (p.z / WELD).floor() as i32,
+                (p.x / weld).floor() as i32,
+                (p.y / weld).floor() as i32,
+                (p.z / weld).floor() as i32,
             )
         };
         let mut weld: std::collections::HashMap<(i32, i32, i32), Vec<usize>> =
@@ -3476,10 +3496,9 @@ impl App {
         for (i, v) in self.retopo.verts.iter().enumerate() {
             weld.entry(cell(v.pos)).or_default().push(i);
         }
-        // Los vertices nuevos aun no estan en `retopo`; su soldadura se
-        // comprueba en un mapa aparte para no indexar fuera de rango.
-        let mut weld_new: std::collections::HashMap<(i32, i32, i32), Vec<usize>> =
-            std::collections::HashMap::new();
+        // Cada vertice existente se reclama una sola vez: si dos puntos de la
+        // rejilla se soldaran al mismo vertice, la celda perderia sus esquinas.
+        let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut added: Vec<RVert> = Vec::new();
         let mut index = vec![vec![0u32; cols + 1]; rows + 1];
         for (r, slot_row) in index.iter_mut().enumerate() {
@@ -3487,13 +3506,15 @@ impl App {
                 let (pos, normal) = preview.grid[r][c];
                 let key = cell(pos);
                 let mut best: Option<(f32, usize)> = None;
-                let mut best_new: Option<(f32, usize)> = None;
                 for dx in -1..=1 {
                     for dy in -1..=1 {
                         for dz in -1..=1 {
                             let k = (key.0 + dx, key.1 + dy, key.2 + dz);
                             if let Some(list) = weld.get(&k) {
                                 for &i in list {
+                                    if claimed.contains(&i) {
+                                        continue;
+                                    }
                                     let d = self.retopo.verts[i].pos.distance_squared(pos);
                                     if d <= weld_sq
                                         && best.map(|(bd, _)| d < bd).unwrap_or(true)
@@ -3502,32 +3523,15 @@ impl App {
                                     }
                                 }
                             }
-                            if let Some(list) = weld_new.get(&k) {
-                                for &i in list {
-                                    let d = added[i].pos.distance_squared(pos);
-                                    if d <= weld_sq
-                                        && best_new.map(|(bd, _)| d < bd).unwrap_or(true)
-                                    {
-                                        best_new = Some((d, i));
-                                    }
-                                }
-                            }
                         }
                     }
                 }
-                let pick_existing = match (best, best_new) {
-                    (Some((d0, _)), Some((d1, _))) => d0 <= d1,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-                *slot = if pick_existing {
-                    best.unwrap().1 as u32
-                } else if let Some((_, ai)) = best_new {
-                    (start + ai) as u32
+                *slot = if let Some((_, i)) = best {
+                    claimed.insert(i);
+                    i as u32
                 } else {
                     let ai = added.len();
                     added.push(RVert { pos, normal });
-                    weld_new.entry(key).or_default().push(ai);
                     (start + ai) as u32
                 };
             }
@@ -3582,6 +3586,36 @@ impl App {
             self.toast("El parche no aporta caras nuevas");
             return;
         }
+        // Solo se guardan los vertices que alguna cara usa: un punto sin cara
+        // se veria como un dot suelto y no forma parte de la malla.
+        let mut used = vec![false; added.len()];
+        for f in &faces {
+            for &i in f {
+                let ai = i as usize;
+                if ai >= start {
+                    used[ai - start] = true;
+                }
+            }
+        }
+        if used.iter().any(|u| !u) {
+            let mut remap = vec![u32::MAX; added.len()];
+            let mut kept: Vec<RVert> = Vec::with_capacity(added.len());
+            for (ai, v) in added.into_iter().enumerate() {
+                if used[ai] {
+                    remap[ai] = (start + kept.len()) as u32;
+                    kept.push(v);
+                }
+            }
+            for f in faces.iter_mut() {
+                for i in f.iter_mut() {
+                    let ai = *i as usize;
+                    if ai >= start {
+                        *i = remap[ai - start];
+                    }
+                }
+            }
+            added = kept;
+        }
         let crosses = self.patch_crosses_symmetry(&preview);
         self.push_undo_named("Parche de rejilla");
         self.retopo.verts.extend(added);
@@ -3607,6 +3641,7 @@ impl App {
             return;
         }
         let lookup = self.mirror_lookup();
+        let base = self.retopo.verts.len();
         let mut map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
         let mut added: Vec<RVert> = Vec::new();
         let mut mirrored: Vec<[u32; 4]> = Vec::new();
@@ -3633,7 +3668,7 @@ impl App {
                 } else {
                     // Simetría exacta: el vértice espejo es el reflejo del
                     // original, sin volver a proyectarlo a la superficie.
-                    let ni = (self.retopo.verts.len() + added.len()) as u32;
+                    let ni = (base + added.len()) as u32;
                     added.push(RVert {
                         pos: self.mirror_pos(v.pos),
                         normal: self.mirror_normal(v.normal),
@@ -3654,6 +3689,36 @@ impl App {
             {
                 mirrored.push(m);
             }
+        }
+        // Igual que en el parche: no se guardan vertices que ninguna cara
+        // reflejada use (serian puntos sueltos en el otro lado).
+        let mut used = vec![false; added.len()];
+        for f in &mirrored {
+            for &i in f {
+                let ai = i as usize;
+                if ai >= base {
+                    used[ai - base] = true;
+                }
+            }
+        }
+        if used.iter().any(|u| !u) {
+            let mut remap = vec![u32::MAX; added.len()];
+            let mut kept: Vec<RVert> = Vec::with_capacity(added.len());
+            for (ai, v) in added.into_iter().enumerate() {
+                if used[ai] {
+                    remap[ai] = (base + kept.len()) as u32;
+                    kept.push(v);
+                }
+            }
+            for f in mirrored.iter_mut() {
+                for i in f.iter_mut() {
+                    let ai = *i as usize;
+                    if ai >= base {
+                        *i = remap[ai - base];
+                    }
+                }
+            }
+            added = kept;
         }
         self.retopo.verts.extend(added);
         self.retopo
@@ -5429,6 +5494,7 @@ impl App {
                         }
                     }
                     let before = self.retopo.faces.len();
+                    let verts_before = self.retopo.verts.len();
                     self.trace_width = 0.08;
                     self.trace_strokes = vec![stroke];
                     self.execute_trace();
@@ -5450,13 +5516,23 @@ impl App {
                             }
                         }
                     }
-                    let passed = after > before && on_surface && inverted == 0;
+                    let mut used_new = vec![false; self.retopo.verts.len() - verts_before];
+                    for f in &self.retopo.faces {
+                        for &i in &f.v {
+                            let i = i as usize;
+                            if i >= verts_before && i < self.retopo.verts.len() {
+                                used_new[i - verts_before] = true;
+                            }
+                        }
+                    }
+                    let loose = used_new.iter().filter(|u| !**u).count();
+                    let passed = after > before && loose == 0 && on_surface && inverted == 0;
                     if let Some(test) = self.test.as_mut() {
                         test.trace_step = Some((
                             passed,
                             format!(
-                                "trazado libre: {} -> {} quads, pegados: {}, al revés: {}",
-                                before, after, on_surface, inverted
+                                "trazado libre: {} -> {} quads, puntos sueltos {}, pegados: {}, al revés: {}",
+                                before, after, loose, on_surface, inverted
                             ),
                         ));
                     }
@@ -5465,6 +5541,9 @@ impl App {
                 96 => {
                     // Parche de rejilla: un lazo cerrado genera una rejilla
                     // conformada y al confirmar los quads quedan pegados.
+                    // Se usa un lazo pequeno y denso a proposito: es el caso
+                    // donde la soldadura con radio fijo fusionaba esquinas y
+                    // dejaba puntos sueltos sin caras.
                     self.tool = Tool::Patch;
                     self.patch_cols = 4;
                     self.patch_rows = 4;
@@ -5476,8 +5555,8 @@ impl App {
                         // dibuja a mano, para que las cuatro esquinas existan.
                         let cx = a.cos();
                         let cy = a.sin();
-                        let x = 0.42 * cx.signum() * cx.abs().powf(0.35);
-                        let y = 0.10 + 0.46 * cy.signum() * cy.abs().powf(0.35);
+                        let x = 0.040 * cx.signum() * cx.abs().powf(0.35);
+                        let y = 0.10 + 0.044 * cy.signum() * cy.abs().powf(0.35);
                         let origin = vec3(x, y, 3.0);
                         if let Some(hit) = self.high.raycast(origin, vec3(0.0, 0.0, -1.0)) {
                             stroke.push(
@@ -5485,11 +5564,11 @@ impl App {
                             );
                         }
                     }
-                    let demo = stroke.clone();
                     self.patch_stroke = stroke;
                     self.finish_patch_stroke();
                     let preview_ok = self.patch_preview.is_some();
                     let before = self.retopo.faces.len();
+                    let verts_before = self.retopo.verts.len();
                     self.commit_patch();
                     let after = self.retopo.faces.len();
                     let mut off_surface = 0usize;
@@ -5518,23 +5597,48 @@ impl App {
                             }
                         }
                     }
+                    // Ningun vertice nuevo sin cara: eso se veia como puntos
+                    // sueltos al confirmar el parche.
+                    let mut used_new = vec![false; self.retopo.verts.len() - verts_before];
+                    for f in &self.retopo.faces {
+                        for &i in &f.v {
+                            let i = i as usize;
+                            if i >= verts_before && i < self.retopo.verts.len() {
+                                used_new[i - verts_before] = true;
+                            }
+                        }
+                    }
+                    let loose = used_new.iter().filter(|u| !**u).count();
                     let expected = self.patch_rows * self.patch_cols;
                     let added = after - before;
                     let passed = preview_ok
-                        && added * 2 >= expected
+                        && added == expected
+                        && loose == 0
                         && off_surface == 0
                         && inverted == 0;
                     if let Some(test) = self.test.as_mut() {
                         test.patch_step = Some((
                             passed,
                             format!(
-                                "parche de rejilla: {} -> {} quads de {}, esquinas fuera {:.3}, al revés: {}",
-                                before, after, expected, worst, inverted
+                                "parche de rejilla: {} -> {} quads de {}, puntos sueltos {}, esquinas fuera {:.3}, al revés: {}",
+                                before, after, expected, loose, worst, inverted
                             ),
                         ));
                     }
                     // Deja una previsualización viva para la captura final:
                     // así se ven las esquinas arrastrables y la tarjeta.
+                    let mut demo = Vec::new();
+                    for i in 0..n {
+                        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                        let cx = a.cos();
+                        let cy = a.sin();
+                        let x = 0.14 * cx.signum() * cx.abs().powf(0.35);
+                        let y = 0.30 + 0.10 * cy.signum() * cy.abs().powf(0.35);
+                        let origin = vec3(x, y, 3.0);
+                        if let Some(hit) = self.high.raycast(origin, vec3(0.0, 0.0, -1.0)) {
+                            demo.push(hit.pos + hit.normal.normalize_or_zero() * RETOPO_LIFT);
+                        }
+                    }
                     self.patch_stroke = demo;
                     self.finish_patch_stroke();
                 }
@@ -10157,6 +10261,68 @@ mod tests {
         let high = dummy_mesh();
         let (verts, faces) = mesh::trace_ribbon(&high, &[vec3(0.0, 0.0, 0.0)], 0.2);
         assert!(verts.is_empty() && faces.is_empty());
+    }
+
+    #[test]
+    fn trace_ribbon_never_leaves_loose_points() {
+        // Cualquier trazo (recto, curvo, cerrado o con pliegues) debe devolver
+        // solo vertices usados por caras: un punto sin quad se ve como si el
+        // trazado no hubiera creado la malla.
+        let high = crate::mesh::generate_study_head();
+        let mut strokes: Vec<Vec<Vec3>> = Vec::new();
+        for k in 0..9 {
+            let y = -0.32 + k as f32 * 0.08;
+            let mut s = Vec::new();
+            for i in 0..28 {
+                let x = -0.70 + i as f32 * 0.05;
+                if let Some(h) = high.raycast(vec3(x, y, 3.0), vec3(0.0, 0.0, -1.0)) {
+                    s.push(h.pos + h.normal.normalize_or_zero() * RETOPO_LIFT);
+                }
+            }
+            strokes.push(s);
+        }
+        for k in 0..7 {
+            let x = -0.57 + k as f32 * 0.19;
+            let mut s = Vec::new();
+            for i in 0..28 {
+                let y = 0.72 - i as f32 * 0.055;
+                if let Some(h) = high.raycast(vec3(x, y, 3.0), vec3(0.0, 0.0, -1.0)) {
+                    s.push(h.pos + h.normal.normalize_or_zero() * RETOPO_LIFT);
+                }
+            }
+            strokes.push(s);
+        }
+        let mut loop_stroke = Vec::new();
+        for i in 0..48 {
+            let a = i as f32 / 48.0 * std::f32::consts::TAU;
+            if let Some(h) = high.raycast(
+                vec3(0.20 * a.cos(), 0.05 + 0.20 * a.sin(), 3.0),
+                vec3(0.0, 0.0, -1.0),
+            ) {
+                loop_stroke.push(h.pos + h.normal.normalize_or_zero() * RETOPO_LIFT);
+            }
+        }
+        strokes.push(loop_stroke);
+        let mut wave = Vec::new();
+        for i in 0..30 {
+            let x = -0.5 + i as f32 * 0.035;
+            let y = 0.25 + 0.18 * (i as f32 * 0.4).sin();
+            if let Some(h) = high.raycast(vec3(x, y, 3.0), vec3(0.0, 0.0, -1.0)) {
+                wave.push(h.pos + h.normal.normalize_or_zero() * RETOPO_LIFT);
+            }
+        }
+        strokes.push(wave);
+        for (si, stroke) in strokes.iter().enumerate() {
+            let (verts, faces) = mesh::trace_ribbon(&high, stroke, 0.10);
+            let mut used = vec![false; verts.len()];
+            for f in &faces {
+                for &i in f {
+                    used[i as usize] = true;
+                }
+            }
+            let loose = used.iter().filter(|u| !**u).count();
+            assert_eq!(loose, 0, "trazo {si}: {loose} punto(s) sin cara");
+        }
     }
 
     #[test]

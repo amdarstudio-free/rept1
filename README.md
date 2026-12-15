@@ -1,11 +1,14 @@
 # rept 1
 
 Herramienta de retopología *clean-room* escrita en Rust con macroquad.
-Versión **1.8.0**.
+Versión **1.8.1**.
 
 Quads pegados a la superficie, aristas rectas, simetría, trazado libre con
 lápiz y parche de rejilla. Carga mallas de hasta **6 millones de triángulos**
 manteniendo la interacción fluida.
+
+La 1.8.1 corrige el parche pequeño o denso: ahora crea todas sus caras y no
+deja puntos sueltos.
 
 ## Compilar y ejecutar
 
